@@ -1,0 +1,90 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: npm ci
+        run: npm ci --no-audit --no-fund
+
+      - name: pod install
+        run: bundle exec pod install --project-directory=ios
+
+      - name: Build (unsigned archive)
+        run: |
+          set -o pipefail
+          cd ios
+          xcodebuild \
+            -workspace Jellyfin.xcworkspace \
+            -scheme Jellyfin \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Jellyfin.xcarchive" \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO | tee "$RUNNER_TEMP/build.log" | tail -30
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP="$RUNNER_TEMP/Jellyfin.xcarchive/Products/Applications/Jellyfin.app"
+          if [ ! -d "$APP" ]; then
+            echo "!! app not found, dump products:"; ls -R "$RUNNER_TEMP/Jellyfin.xcarchive/Products" | head -50; exit 1
+          fi
+          echo "=== Info.plist 关键项 ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || echo "MinimumOSVersion 未显式声明(默认按 deployment target)"
+
+          # 去掉签名痕迹（TrollStore 安装时会重新签名）
+          rm -rf "$APP/_CodeSignature"
+          find "$APP" -name "*.mobileprovision" -delete || true
+
+          # 可选：ldid 伪签名，兼容性更好
+          brew install ldid >/dev/null 2>&1 || true
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S9 "$APP/Jellyfin" || true
+            find "$APP/Frameworks" -maxdepth 1 -type d -name "*.framework" 2>/dev/null | while read -r fw; do
+              n=$(basename "$fw" .framework); [ -f "$fw/$n" ] && ldid -S9 "$fw/$n" || true
+            done
+            find "$APP/Frameworks" -maxdepth 1 -name "*.dylib" 2>/dev/null | while read -r d; do ldid -S9 "$d" || true; done
+          fi
+
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry Jellyfin-unsigned.ipa Payload
+          ls -lh Jellyfin-unsigned.ipa
+          shasum -a 256 Jellyfin-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jellyfin-unsigned-ipa
+          path: ${{ runner.temp }}/Jellyfin-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
